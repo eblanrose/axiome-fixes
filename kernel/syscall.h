@@ -36,6 +36,28 @@
 #define SYS_SHM_ATTACH 30
 #define SYS_MKFIFO 31
 #define SYS_DRIVER_RESCAN 32
+#define SYS_SOCKET_CREATE 33
+#define SYS_SOCKET_BIND   34
+#define SYS_SOCKET_CONNECT 35
+#define SYS_SOCKET_SEND   36
+#define SYS_SOCKET_RECV   37
+#define SYS_SOCKET_CLOSE  38
+#define SYS_SOCKET_LISTEN 39
+#define SYS_SOCKET_ACCEPT 40
+
+/* ---- user rank system (docs/user-rank-system-spec.md) ---- */
+#define SYS_GETUID   41
+#define SYS_GETEUID  42
+#define SYS_GETGID   43
+#define SYS_GETEGID  44
+#define SYS_SETUID   45
+#define SYS_SETGID   46
+#define SYS_GETROLE  47
+#define SYS_CHMOD    48
+#define SYS_CHOWN    49
+#define SYS_GETCAP   50
+#define SYS_SETCAP   51
+#define SYS_GETPWNAM 52   /* name -> uid/gid (see sys_getpwnam) */
 
 /* File-type bits for st_mode (subset of POSIX). */
 #define S_IFREG 0x8000

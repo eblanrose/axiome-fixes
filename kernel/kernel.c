@@ -20,6 +20,14 @@
 #include "elf.h"
 #include "ide.h"
 #include "fat32.h"
+#include "axiomefs.h"
+#include "security.h"
+#include "netdev.h"
+#include "socket.h"
+#include "loopback.h"
+#include "tcp.h"
+#include "arp.h"
+#include "e1000.h"
 
 void mb2_parse(unsigned long mb2_info_addr);
 void isr_init(void);
@@ -32,6 +40,15 @@ static void exec_embedded_init(void)
     uint8_t *start = _binary_userspace_init_elf_start;
     size_t size = (size_t)(_binary_userspace_init_elf_end - start);
     printk("Init: embedded ELF is %lu bytes\n", size);
+    exec_user_program(start, size, "init");
+}
+
+/* Respawn the userspace init process after it has exited. */
+void kernel_respawn_init(void)
+{
+    uint8_t *start = _binary_userspace_init_elf_start;
+    size_t size = (size_t)(_binary_userspace_init_elf_end - start);
+    printk("Init: respawning userspace init\n");
     exec_user_program(start, size, "init");
 }
 
@@ -138,10 +155,24 @@ void kmain(unsigned long magic, unsigned long mb2_info_addr)
     procfs_init();
 
     pci_init();
+
+    /* Network stack init: mbuf pool, loopback, protocol handlers.
+       Must come before driver_init() because e1000 probe needs mbufs. */
+    net_init();
+    socket_init();
+
     driver_init();
     devfs_init();
 
     fat32_automount();
+
+    /* Mount the axiomefs persistent root from partition 1 of the boot disk
+       (second MBR partition, 0-indexed) and parse /etc/passwd into the
+       in-kernel user database. */
+    axiomefs_mount_part(0, 0, 1, "/");
+    security_init();
+
+    klog_init_late();
 
     uint64_t sys_ret = syscall_dispatch(SYS_PRINT, (uint64_t)"hello from syscall dispatch", 0, 0, 0, 0);
     printk("Syscall dispatch returned: %lu\n", sys_ret);
@@ -157,15 +188,33 @@ void kmain(unsigned long magic, unsigned long mb2_info_addr)
     printk("APIC: tick");
     __asm__ volatile("sti");
 
+    klog_flush();
+
+    /* Hand control to the shell with a clean framebuffer: the boot logs that
+       scrolled above are not kernel noise the user needs to see. Scheduler
+       bookkeeping is routed to klog() (serial + /var/log/kernel.log only), so the
+       running shell stays free of visual noise. */
+    if (fb_active())
+        fb_clear();
+
     sched_yield();
 
     while (1)
     {
         softirq_poll();
+        e1000_rx_poll();
 
         yield_count++;
+        if ((yield_count % 50) == 0)
+        {
+            arp_tick();
+            tcp_tick((uint32_t)(yield_count * 10));  /* rough ms estimate */
+        }
         if ((yield_count % 5) == 0)
+        {
+            klog_flush();
             sched_yield();
+        }
 
         __asm__ volatile("hlt");
     }

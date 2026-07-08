@@ -16,6 +16,11 @@ static struct thread *ready_head;
 static struct thread *zombie_head;
 static int next_pid = 1;
 
+/* The userspace init process. If it ever exits (killed or naturally), the
+   scheduler respawns it on the next yield. */
+static struct thread *g_init_thread;
+static int g_init_dead;
+
 static void thread_init_vfs(struct thread *t)
 {
     for (int i = 0; i < MAX_FD; i++)
@@ -40,11 +45,31 @@ static void thread_init_vfs(struct thread *t)
 
     for (int i = 0; i < IPC_MAX; i++)
         t->ipc[i] = -1;
+
+    /* Default security context. Real user threads inherit their parent's
+       context in sched_spawn_user_in(); this is only the fallback when no
+       parent context exists yet. */
+    t->uid = t->euid = t->suid = 0;
+    t->gid = t->egid = t->sgid = 0;
+    t->role = ROLE_USER;
+    t->caps_eff = t->caps_prm = t->caps_inh = role_caps[ROLE_USER];
+}
+
+/* Initialize a thread to the privileged SYSTEM role (kernel daemons / init).
+   Capabilities are unbounded and the VFS permission checks are bypassed. */
+static void thread_set_system(struct thread *t)
+{
+    t->uid = t->euid = t->suid = 0;
+    t->gid = t->egid = t->sgid = 0;
+    t->role = ROLE_SYSTEM;
+    t->caps_eff = t->caps_prm = t->caps_inh = 0xFFFFFFFFULL;
 }
 
 static struct thread *thread_find_by_pid(int pid);
 
 static struct thread *idle_ptr;
+
+static void sched_check_init(void);
 
 int sched_new_pid(void)
 {
@@ -85,6 +110,7 @@ void sched_init(void)
     current->parent_pid = 0;
     current->exit_status = 0;
     __builtin_strcpy(current->name, "main");
+    thread_set_system(current);
 
     ready_head = current;
 
@@ -101,10 +127,11 @@ void sched_init(void)
     idle_thread.pid = sched_new_pid();
     idle_thread.parent_pid = 0;
     idle_thread.exit_status = 0;
+    thread_set_system(&idle_thread);
 
     idle_ptr = &idle_thread;
 
-    printk("Sched: initialized\n");
+    klog("Sched: initialized\n");
 }
 
 struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
@@ -162,7 +189,7 @@ struct thread *sched_spawn(void (*func)(void*), void *arg, const char *name)
         ready_head = t;
     }
 
-    printk("Sched: spawned '%s' rsp=0x%lx\n", t->name, t->rsp);
+    klog("Sched: spawned '%s' rsp=0x%lx\n", t->name, t->rsp);
     return t;
 }
 
@@ -226,6 +253,22 @@ struct thread *sched_spawn_user_in(uint64_t *pml4, void *rip, void *user_rsp,
     t->name[i] = 0;
     thread_init_vfs(t);
 
+    /* Inherit the full security context from the spawning (parent) thread.
+       fork: child == parent context. spawn: child inherits unless a SYSTEM
+       role overrides at exec time (not needed here). */
+    {
+        struct thread *parent = current;
+        if (parent)
+        {
+            t->uid = parent->uid;   t->euid = parent->euid; t->suid = parent->suid;
+            t->gid = parent->gid;   t->egid = parent->egid; t->sgid = parent->sgid;
+            t->role     = parent->role;
+            t->caps_eff = parent->caps_eff;
+            t->caps_prm = parent->caps_prm;
+            t->caps_inh = parent->caps_inh;
+        }
+    }
+
     if (ready_head)
     {
         t->next = ready_head;
@@ -240,7 +283,7 @@ struct thread *sched_spawn_user_in(uint64_t *pml4, void *rip, void *user_rsp,
         ready_head = t;
     }
 
-    printk("Sched: spawned user thread '%s' pid=%d rsp=0x%lx\n", t->name, t->pid, t->rsp);
+    klog("Sched: spawned user thread '%s' pid=%d rsp=0x%lx\n", t->name, t->pid, t->rsp);
     return t;
 }
 
@@ -280,6 +323,7 @@ static void reap_zombies(void)
 void sched_yield(void)
 {
     reap_zombies();
+    sched_check_init();
 
     if (!ready_head)
         return;
@@ -308,7 +352,13 @@ void sched_exit(int status)
     struct thread *self = current;
     self->state = THREAD_ZOMBIE;
     self->exit_status = status;
-    printk("Sched: '%s' (pid=%d) exiting status=%d\n", self->name, self->pid, status);
+    klog("Sched: '%s' (pid=%d) exiting status=%d\n", self->name, self->pid, status);
+
+    if (self == g_init_thread)
+    {
+        g_init_dead = 1;
+        klog("Sched: init (pid=%d) exited -- will respawn\n", self->pid);
+    }
 
     if (ready_head == self)
     {
@@ -376,6 +426,45 @@ static struct thread *thread_find_by_pid(int pid)
 struct thread *sched_find_by_pid(int pid)
 {
     return thread_find_by_pid(pid);
+}
+
+void sched_mark_init(struct thread *t)
+{
+    g_init_thread = t;
+}
+
+int sched_is_protected(struct thread *t)
+{
+    return (t == &main_thread || t == &idle_thread);
+}
+
+/* Guard the kernel's own threads (main/idle) against being killed.
+   Returns 0 if the kill may proceed, or a negative errno to block it.
+   A privileged caller (non-USER) attempting to kill main/idle is a fatal
+   mistake, so the kernel panics rather than silently allowing it. */
+int sched_protected_kill(struct thread *victim, struct thread *killer)
+{
+    if (!sched_is_protected(victim))
+        return 0;
+    if (killer && killer->role == ROLE_USER)
+        return -EPERM;
+    kernel_panic(victim == &main_thread ? "Attempted to kill main!"
+                                        : "Attempted to kill idle!");
+    return 0; /* unreachable */
+}
+
+/* If the userspace init process died, reap its zombie and respawn it. */
+static void sched_check_init(void)
+{
+    if (!g_init_dead)
+        return;
+    g_init_dead = 0;
+    if (g_init_thread)
+    {
+        sched_reap_zombie(g_init_thread);
+        g_init_thread = 0;
+    }
+    kernel_respawn_init();
 }
 
 void sched_foreach(void (*fn)(struct thread *, void *), void *arg)
@@ -505,6 +594,7 @@ int sched_enum_procs(struct proc_info *buf, int max)
             buf[n].pid = (t)->pid; \
             buf[n].parent_pid = (t)->parent_pid; \
             buf[n].state = (t)->state; \
+            buf[n].uid = (int)(t)->uid; \
             int _i; \
             for (_i = 0; _i < 15 && (t)->name[_i]; _i++) \
                 buf[n].name[_i] = (t)->name[_i]; \
